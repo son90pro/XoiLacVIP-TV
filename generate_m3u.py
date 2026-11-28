@@ -8,79 +8,88 @@ USER_AGENT = (
     "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36"
 )
-HEADERS = {
+API_HEADERS = {
     "User-Agent": USER_AGENT,
     "Referer": f"{BASE_URL}/",
     "X-Requested-With": "XMLHttpRequest",
     "Accept": "*/*",
 }
+PAGE_HEADERS = {
+    "User-Agent": USER_AGENT,
+    "Referer": f"{BASE_URL}/",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+}
 
-M3U8_PATTERN = re.compile(r"https?://[^\s\"'<>\\]+\.m3u8(?:\?[^\s\"'<>\\]*)?", re.IGNORECASE)
+M3U8_PATTERN = re.compile(
+    r"https?://[^\s\"'<>\\]+\.m3u8(?:\?[^\s\"'<>\\]*)?",
+    re.IGNORECASE,
+)
 
 
-def get_matches():
-    resp = requests.get(LIST_URL, headers=HEADERS, timeout=20)
+def clean_text(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "")).strip()
+
+
+def get_matches(session: requests.Session) -> list[dict]:
+    resp = session.get(LIST_URL, headers=API_HEADERS, timeout=20)
     resp.raise_for_status()
-    html_items = resp.json().get("data", {}).get("htmls", [])
+    payload = resp.json()
 
+    html_items = payload.get("data", {}).get("htmls", [])
     matches = []
+
     for raw_html in html_items:
         soup = BeautifulSoup(raw_html, "html.parser")
         card = soup.select_one("div.main-grid-match")
         if not card:
             continue
 
-        fid = card.get("data-fid", "")
-        league = (card.get("data-league") or "Bóng đá").strip()
-        home = (card.select_one(".gmd-home_team p").get_text(strip=True)
-                if card.select_one(".gmd-home_team p") else "Home")
-        away = (card.select_one(".gmd-away_team p").get_text(strip=True)
-                if card.select_one(".gmd-away_team p") else "Away")
-        logo = (card.select_one(".gmd-comp_logo").get("src", "")
-                if card.select_one(".gmd-comp_logo") else "")
+        fid = clean_text(card.get("data-fid", ""))
+        league = clean_text(card.get("data-league", "")) or "Bóng đá"
+
+        home_el = card.select_one(".gmd-home_team p")
+        away_el = card.select_one(".gmd-away_team p")
+        home = clean_text(home_el.get_text()) if home_el else "Home"
+        away = clean_text(away_el.get_text()) if away_el else "Away"
+
+        logo_el = card.select_one(".gmd-comp_logo")
+        logo = clean_text(logo_el.get("src", "")) if logo_el else ""
 
         link_el = card.select_one("a.commentator[href]")
         if not link_el:
             continue
 
-        href = link_el.get("href", "").strip()
+        href = clean_text(link_el.get("href", ""))
+        if not href:
+            continue
+
         watch_url = href if href.startswith("http") else f"{BASE_URL}{href}"
         blv_el = link_el.select_one("span")
-        blv = re.sub(r"\s+", " ", blv_el.get_text(" ", strip=True)) if blv_el else ""
-        title = f"{home} vs {away}" + (f" [{blv}]" if blv else "")
+        blv = clean_text(blv_el.get_text(" ")) if blv_el else ""
 
-        matches.append({
-            "fid": fid,
-            "league": league,
-            "title": title,
-            "logo": logo,
-            "watch_url": watch_url,
-        })
+        title = f"{home} vs {away}" + (f" [{blv}]" if blv else "")
+        matches.append(
+            {
+                "fid": fid,
+                "league": league,
+                "title": title,
+                "logo": logo,
+                "watch_url": watch_url,
+            }
+        )
+
     return matches
 
 
 def extract_m3u8_from_watch_page(session: requests.Session, watch_url: str) -> list[str]:
-    resp = session.get(
-        watch_url,
-        headers={
-            "User-Agent": USER_AGENT,
-            "Referer": f"{BASE_URL}/",
-        },
-        timeout=20,
-    )
+    resp = session.get(watch_url, headers=PAGE_HEADERS, timeout=20)
     resp.raise_for_status()
-    # Unescape \/ nếu URL nằm trong JSON/script nhúng
     text = resp.text.replace("\\/", "/")
-    found = M3U8_PATTERN.findall(text)
-    # Loại trùng giữ nguyên thứ tự
-    return list(dict.fromkeys(found))
+    found = [clean_text(u) for u in M3U8_PATTERN.findall(text)]
+    return list(dict.fromkeys(u for u in found if u))
 
 
-def main():
-    matches = get_matches()
-    print(f"Tìm thấy {len(matches)} trận có link phát.")
-
-    session = requests.Session()
+def build_playlist(matches: list[dict], session: requests.Session) -> tuple[str, int]:
     lines = ["#EXTM3U"]
     stream_count = 0
 
@@ -88,7 +97,11 @@ def main():
         try:
             urls = extract_m3u8_from_watch_page(session, m["watch_url"])
         except Exception as exc:
-            print(f"[Lỗi] {m['title']}: {exc}")
+            print(f"[Warn] Không lấy được luồng cho '{m['title']}': {exc}")
+            continue
+
+        if not urls:
+            print(f"[Info] Chưa thấy .m3u8 trực tiếp trong HTML của '{m['title']}'")
             continue
 
         for idx, stream_url in enumerate(urls, start=1):
@@ -102,12 +115,27 @@ def main():
             lines.append(stream_url)
             stream_count += 1
 
-    with open("playlist.m3u", "w", encoding="utf-8") as f:
-        f.write("\n".join(lines) + ("\n" if stream_count else ""))
+    content = "\n".join(lines) + "\n" if stream_count > 0 else "#EXTM3U\n"
+    return content, stream_count
 
-    print(f"Hoàn tất: xuất {stream_count} luồng .m3u8 ra playlist.m3u")
+
+def main() -> None:
+    session = requests.Session()
+    try:
+        matches = get_matches(session)
+    except Exception as exc:
+        print(f"[Error] Lỗi gọi danh sách trận: {exc}")
+        raise SystemExit(1)
+
+    print(f"Tổng số trận có link BLV/phát: {len(matches)}")
+    content, stream_count = build_playlist(matches, session)
+
+    with open("playlist.m3u", "w", encoding="utf-8") as f:
+        f.write(content)
+
+    print(f"Hoàn tất: đã ghi {stream_count} luồng vào playlist.m3u")
 
 
 if __name__ == "__main__":
     main()
-
+    
