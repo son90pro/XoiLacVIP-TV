@@ -1,36 +1,43 @@
-name: Auto Update Sutbong M3U
+name: Update M3U Playlist
 
 on:
   schedule:
-    - cron: '0 * * * *' # Chạy tự động mỗi giờ một lần
-  workflow_dispatch: # Cho phép bấm chạy thủ công trên GitHub
+    - cron: "*/30 * * * *"
+  workflow_dispatch: {}
+
+permissions:
+  contents: write
 
 jobs:
-  update-playlist:
+  update-m3u:
     runs-on: ubuntu-latest
-
     steps:
-    - name: Checkout repository
-      uses: actions/checkout@v3
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-    - name: Set up Python
-      uses: actions/setup-python@v4
-      with:
-        python-version: '3.10'
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
-    - name: Install dependencies
-      run: |
-        python -m pip install --upgrade pip
-        pip install cloudscraper requests
+      - name: Install dependencies
+        run: pip install requests
 
-    - name: Run script to generate M3U
-      run: python generate_m3u.py
+      - name: Generate playlist.m3u
+        env:
+          SOURCE_API_URL: ${{ secrets.SOURCE_API_URL }}
+          SOURCE_REFERER: ${{ secrets.SOURCE_REFERER }}
+        run: python generate_m3u.py
 
-    - name: Commit and push if changes are detected
-      run: |
-        git config --global user.name 'github-actions[bot]'
-        git config --global user.email 'github-actions[bot]@users.noreply.github.com'
-        git add playlist.m3u
-        git commit -m "Auto-update M3U playlist [skip ci]" || exit 0
-        git push
-        
+      - name: Commit and push if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add playlist.m3u
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: update playlist.m3u"
+            git push
+          else
+            echo "Không có thay đổi mới."
+          fi
+          
