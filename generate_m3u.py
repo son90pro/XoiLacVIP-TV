@@ -1,4 +1,5 @@
 import re
+from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 import requests
 
@@ -24,6 +25,10 @@ M3U8_PATTERN = re.compile(
     r"https?://[^\s\"'<>\\]+\.m3u8(?:\?[^\s\"'<>\\]*)?",
     re.IGNORECASE,
 )
+PLAYER_URL_PATTERN = re.compile(
+    r"https?://[^\s\"'<>\\]+(?:domainkqt|chanel|channel|player|embed|stream)[^\s\"'<>\\]*",
+    re.IGNORECASE,
+)
 
 
 def clean_text(text: str) -> str:
@@ -32,11 +37,13 @@ def clean_text(text: str) -> str:
 
 def get_matches(session: requests.Session) -> list[dict]:
     resp = session.get(LIST_URL, headers=API_HEADERS, timeout=20)
+    print(f"[Debug] /filter/now status={resp.status_code}, len={len(resp.text)}")
     resp.raise_for_status()
     payload = resp.json()
 
     html_items = payload.get("data", {}).get("htmls", [])
     matches = []
+    seen_urls = set()
 
     for raw_html in html_items:
         soup = BeautifulSoup(raw_html, "html.parser")
@@ -55,7 +62,9 @@ def get_matches(session: requests.Session) -> list[dict]:
         logo_el = card.select_one(".gmd-comp_logo")
         logo = clean_text(logo_el.get("src", "")) if logo_el else ""
 
-        link_el = card.select_one("a.commentator[href]")
+        link_el = card.select_one("a.commentator[href]") or card.select_one(
+            "a[href*='/truc-tiep/']"
+        )
         if not link_el:
             continue
 
@@ -63,11 +72,15 @@ def get_matches(session: requests.Session) -> list[dict]:
         if not href:
             continue
 
-        watch_url = href if href.startswith("http") else f"{BASE_URL}{href}"
+        watch_url = urljoin(BASE_URL, href)
+        if watch_url in seen_urls:
+            continue
+        seen_urls.add(watch_url)
+
         blv_el = link_el.select_one("span")
         blv = clean_text(blv_el.get_text(" ")) if blv_el else ""
-
         title = f"{home} vs {away}" + (f" [{blv}]" if blv else "")
+
         matches.append(
             {
                 "fid": fid,
@@ -84,8 +97,36 @@ def get_matches(session: requests.Session) -> list[dict]:
 def extract_m3u8_from_watch_page(session: requests.Session, watch_url: str) -> list[str]:
     resp = session.get(watch_url, headers=PAGE_HEADERS, timeout=20)
     resp.raise_for_status()
-    text = resp.text.replace("\\/", "/")
-    found = [clean_text(u) for u in M3U8_PATTERN.findall(text)]
+    html_text = resp.text.replace("\\/", "/")
+
+    found = [clean_text(u) for u in M3U8_PATTERN.findall(html_text)]
+
+    soup = BeautifulSoup(html_text, "html.parser")
+    candidate_iframes = []
+    for iframe in soup.select("iframe"):
+        src = clean_text(iframe.get("src") or iframe.get("data-src") or "")
+        if src and ("facebook.com/plugins" not in src):
+            candidate_iframes.append(urljoin(watch_url, src))
+
+    for extra_url in PLAYER_URL_PATTERN.findall(html_text):
+        cleaned = clean_text(extra_url)
+        if cleaned and "facebook.com/plugins" not in cleaned:
+            candidate_iframes.append(cleaned)
+
+    for iframe_url in list(dict.fromkeys(candidate_iframes))[:5]:
+        try:
+            iframe_headers = {
+                "User-Agent": USER_AGENT,
+                "Referer": watch_url,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            }
+            sub_resp = session.get(iframe_url, headers=iframe_headers, timeout=20)
+            sub_resp.raise_for_status()
+            sub_text = sub_resp.text.replace("\\/", "/")
+            found.extend(clean_text(u) for u in M3U8_PATTERN.findall(sub_text))
+        except Exception as exc:
+            print(f"[Warn] Lỗi đọc iframe {iframe_url}: {exc}")
+
     return list(dict.fromkeys(u for u in found if u))
 
 
@@ -101,7 +142,7 @@ def build_playlist(matches: list[dict], session: requests.Session) -> tuple[str,
             continue
 
         if not urls:
-            print(f"[Info] Chưa thấy .m3u8 trực tiếp trong HTML của '{m['title']}'")
+            print(f"[Info] Chưa tìm thấy .m3u8 cho '{m['title']}'")
             continue
 
         for idx, stream_url in enumerate(urls, start=1):
@@ -127,7 +168,7 @@ def main() -> None:
         print(f"[Error] Lỗi gọi danh sách trận: {exc}")
         raise SystemExit(1)
 
-    print(f"Tổng số trận có link BLV/phát: {len(matches)}")
+    print(f"Tổng số trận tìm được: {len(matches)}")
     content, stream_count = build_playlist(matches, session)
 
     with open("playlist.m3u", "w", encoding="utf-8") as f:
