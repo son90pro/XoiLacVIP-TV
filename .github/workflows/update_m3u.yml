@@ -21,12 +21,9 @@ jobs:
           python-version: "3.12"
 
       - name: Install dependencies
-        run: pip install requests
+        run: pip install --upgrade pip && pip install requests beautifulsoup4
 
-      - name: Generate playlist.m3u
-        env:
-          SOURCE_API_URL: ${{ secrets.SOURCE_API_URL }}
-          SOURCE_REFERER: ${{ secrets.SOURCE_REFERER }}
+      - name: Run generate_m3u.py
         run: python generate_m3u.py
 
       - name: Commit and push if changed
@@ -38,6 +35,5 @@ jobs:
             git commit -m "chore: update playlist.m3u"
             git push
           else
-            echo "Không có thay đổi mới."
+            echo "Không có thay đổi cho playlist.m3u."
           fi
-          
