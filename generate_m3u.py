@@ -1,15 +1,16 @@
 import json
 import os
 import re
-from urllib.parse import urljoin
+from typing import Dict, List, Set, Tuple
+from urllib.parse import urljoin, urlparse
+
 from bs4 import BeautifulSoup
 import requests
 
 BASE_URL = "https://xoilac365g.mobi"
 FEED_URLS = [
-    f"{BASE_URL}/sport/football/filter/hot",
-    f"{BASE_URL}/sport/football/filter/now",
-    f"{BASE_URL}/",
+    BASE_URL + "/sport/football/filter/hot",
+    BASE_URL + "/sport/football/filter/now",
 ]
 
 DEFAULT_REFERRER = "https://xlz.domainkqt.cc/"
@@ -19,12 +20,13 @@ USER_AGENT = (
 )
 GROUP_TITLE = "Xôi Lạc Z TV"
 
-# Đặt VERIFY_STREAMS = True nếu muốn thử probe nhanh link trước khi ghi
-VERIFY_STREAMS = False
+MAX_MATCHES = 30
+MAX_IFRAMES_PER_MATCH = 2
+REQUEST_TIMEOUT = 7
 
 API_HEADERS = {
     "User-Agent": USER_AGENT,
-    "Referer": f"{BASE_URL}/",
+    "Referer": BASE_URL + "/",
     "Origin": BASE_URL,
     "X-Requested-With": "XMLHttpRequest",
     "Accept": "application/json, text/javascript, */*; q=0.01",
@@ -33,8 +35,8 @@ API_HEADERS = {
 
 PAGE_HEADERS = {
     "User-Agent": USER_AGENT,
-    "Referer": f"{BASE_URL}/",
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8",
+    "Referer": BASE_URL + "/",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
     "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
 }
 
@@ -46,63 +48,61 @@ BLOCKED_DOMAINS = (
     "google-analytics.com",
     "chatboxn.com",
     "animation.api-score.com",
+    "wp-json/oembed",
 )
 
 STREAM_URL_PATTERN = re.compile(
-    r"https?://[^\s\"'<>\\]+?\.(?:flv|m3u8)(?:\?[^\s\"'<>\\]*)?",
+    r"https?://[^\s\"'<>\\)]+?\.(?:flv|m3u8)(?:\?[^\s\"'<>\\)]*)?",
     re.IGNORECASE,
 )
 
-IFRAME_HINT_PATTERN = re.compile(
-    r"https?://[^\s\"'<>\\]*(?:domainkqt|chanel|channel|player|embed)[^\s\"'<>\\]*",
+PLAYER_IFRAME_PATTERN = re.compile(
+    r"https?://[^\s\"'<>\\)]*(?:domainkqt|chanel|channel)[^\s\"'<>\\)]*",
     re.IGNORECASE,
 )
 
-SPORT_EMOJI_MAP = {
-    "football": "⚽",
-    "basketball": "🏀",
-    "tennis": "🥎",
-    "volleyball": "🏐",
-    "badminton": "🏸",
-    "lol": "🎮",
-    "dota2": "🎮",
-    "csgo": "🎮",
-    "esports": "🎮",
-}
+
+def clean_url(url):
+    u = (url or "").strip()
+    return u.rstrip("\\\"',;)]")
 
 
-def clean_text(text: str) -> str:
-    return re.sub(r"\s+", " ", (text or "")).strip()
+def clean_text(text):
+    return re.sub(r"\s+", " ", text or "").strip()
 
 
-def normalize_escaped_text(raw: str) -> str:
+def normalize_text(raw):
     if not raw:
         return ""
-    return (
-        raw.replace("\\/", "/")
-        .replace("\\u002F", "/")
-        .replace("\\u003A", ":")
-        .replace("\\u003F", "?")
-        .replace("\\u003D", "=")
-        .replace("\\u0026", "&")
-        .replace("&amp;", "&")
-    )
+    return raw.replace("\\/", "/").replace('\\"', '"').replace("&amp;", "&")
 
 
-def is_blocked_url(url: str) -> bool:
+def is_blocked_url(url):
     low = url.lower()
-    return any(dom in low for dom in BLOCKED_DOMAINS)
+    for dom in BLOCKED_DOMAINS:
+        if dom in low:
+            return True
+    return False
 
 
-def detect_sport_emoji(text_or_logo: str) -> str:
-    low = (text_or_logo or "").lower()
-    for key, emoji in SPORT_EMOJI_MAP.items():
-        if f"/{key}/" in low or key in low:
-            return emoji
-    return "⚽"
+def get_origin(url):
+    parsed = urlparse(url)
+    if parsed.scheme and parsed.netloc:
+        return "{}://{}".format(parsed.scheme, parsed.netloc)
+    return BASE_URL
 
 
-def extract_html_chunks(raw_text: str) -> list[str]:
+def dedup_preserve_order(items):
+    seen = set()
+    result = []
+    for item in items:
+        if item and item not in seen:
+            seen.add(item)
+            result.append(item)
+    return result
+
+
+def extract_html_chunks(raw_text):
     stripped = raw_text.strip()
     if stripped.startswith("{"):
         try:
@@ -113,211 +113,199 @@ def extract_html_chunks(raw_text: str) -> list[str]:
                     return [x for x in htmls if isinstance(x, str) and x.strip()]
         except Exception:
             pass
-    return [raw_text] if raw_text else []
+    return []
 
 
-def parse_match_cards(raw_html: str, seen_keys: set[str]) -> list[dict]:
-    soup = BeautifulSoup(raw_html, "html.parser")
-    results = []
-
-    cards = soup.select("div.main-grid-match")
-    if not cards:
-        cards = [soup]
-
-    for card in cards:
-        fid = clean_text(card.get("data-fid", "")) if hasattr(card, "get") else ""
-        sport = (
-            clean_text(card.get("data-sport", "")) if hasattr(card, "get") else ""
-        )
-
-        home_el = card.select_one(".gmd-home_team p, .h-team-name")
-        away_el = card.select_one(".gmd-away_team p")
-        if not away_el:
-            away_names = card.select(".h-team-name")
-            away_el = away_names[1] if len(away_names) > 1 else None
-
-        home = clean_text(home_el.get_text()) if home_el else ""
-        away = clean_text(away_el.get_text()) if away_el else ""
-
-        logo_el = card.select_one(
-            ".gmd-home_team img, .team-logo-group img, .gmd-comp_logo, img[src*='sportpulseapiz.com']"
-        )
-        logo = ""
-        if logo_el:
-            logo = clean_text(
-                logo_el.get("data-src") or logo_el.get("src") or ""
-            )
-
-        time_el = card.select_one(".gmd-time, .h-time, .match-time")
-        time_str = clean_text(time_el.get_text()) if time_el else ""
-
-        is_live = False
-        card_classes = " ".join(card.get("class") or []) if hasattr(card, "get") else ""
-        if any(
-            kw in (card_classes + " " + time_str).lower()
-            for kw in ("live", "playing", "đang đá", "hiệp", "set", "🟢")
-        ):
-            is_live = True
-
-        link_els = []
-        for a in card.select("a[href]"):
-            href = clean_text(a.get("href", ""))
-            if "/truc-tiep/" in href or "commentator" in (a.get("class") or []):
-                link_els.append(a)
-
-        if not link_els and hasattr(card, "name") and card.name == "a":
-            href = clean_text(card.get("href", ""))
-            if "/truc-tiep/" in href:
-                link_els.append(card)
-
-        for a in link_els:
-            watch_url = urljoin(BASE_URL, clean_text(a.get("href", "")))
-            blv_el = a.select_one("span")
-            blv = clean_text(blv_el.get_text(" ")) if blv_el else ""
-
-            dedup_key = f"{fid}|{watch_url}|{blv}"
-            if dedup_key in seen_keys:
-                continue
-            seen_keys.add(dedup_key)
-
-            emoji = detect_sport_emoji(f"{sport} {logo}")
-            match_pair = f"{home} vs {away}".strip(" v") or clean_text(
-                a.get("title", "")
-            ) or "Trận trực tiếp"
-
-            prefix = "🟢 " if is_live else ""
-            time_part = f"{time_str} " if time_str else ""
-            blv_part = f" ({blv})" if blv else ""
-            display_name = f"{prefix}{time_part}{emoji} {match_pair}{blv_part}".strip()
-
-            results.append(
-                {
-                    "fid": fid,
-                    "logo": logo,
-                    "display_name": display_name,
-                    "watch_url": watch_url,
-                }
-            )
-
-    return results
-
-
-def get_matches(session: requests.Session) -> list[dict]:
+def get_matches(session):
+    # type: (requests.Session) -> List[Dict[str, str]]
     matches = []
-    seen_keys = set()
+    seen = set()
 
-    for url in FEED_URLS:
-        headers = API_HEADERS if "/filter/" in url else PAGE_HEADERS
+    for feed_url in FEED_URLS:
         try:
-            resp = session.get(url, headers=headers, timeout=20)
-            print(f"[Debug] {url} -> status={resp.status_code}")
+            resp = session.get(feed_url, headers=API_HEADERS, timeout=REQUEST_TIMEOUT)
+            print("[Debug] {} -> status={}".format(feed_url, resp.status_code))
             if resp.status_code != 200:
                 continue
-            for chunk in extract_html_chunks(resp.text):
-                matches.extend(parse_match_cards(chunk, seen_keys))
+
+            for raw_html in extract_html_chunks(resp.text):
+                soup = BeautifulSoup(raw_html, "html.parser")
+                card = soup.select_one("div.main-grid-match")
+                if not card:
+                    continue
+
+                fid = clean_text(card.get("data-fid", ""))
+                home_el = card.select_one(".gmd-home_team p")
+                away_el = card.select_one(".gmd-away_team p")
+                home = clean_text(home_el.get_text()) if home_el else ""
+                away = clean_text(away_el.get_text()) if away_el else ""
+
+                logo_el = card.select_one(
+                    ".gmd-comp_logo, img[src*='sportpulseapiz.com']"
+                )
+                logo = clean_url(logo_el.get("src", "")) if logo_el else ""
+
+                time_el = card.select_one(".gmd-time")
+                time_str = clean_text(time_el.get_text()) if time_el else ""
+
+                for a in card.select("a.commentator[href], a[href*='/truc-tiep/']"):
+                    watch_url = clean_url(urljoin(BASE_URL, a.get("href", "")))
+                    if not watch_url or watch_url in seen:
+                        continue
+                    seen.add(watch_url)
+
+                    blv_el = a.select_one("span")
+                    blv = clean_text(blv_el.get_text(" ")) if blv_el else ""
+                    pair = "{} vs {}".format(home, away).strip(" v") or "Trận trực tiếp"
+                    time_part = "{} ".format(time_str) if time_str else ""
+                    blv_part = " ({})".format(blv) if blv else ""
+                    display_name = "{}⚽ {}{}".format(time_part, pair, blv_part).strip()
+
+                    matches.append(
+                        {
+                            "fid": fid,
+                            "logo": logo,
+                            "display_name": display_name,
+                            "watch_url": watch_url,
+                        }
+                    )
+                    if len(matches) >= MAX_MATCHES:
+                        return matches
         except Exception as exc:
-            print(f"[Warn] Lỗi lấy {url}: {exc}")
+            print("[Warn] Lỗi lấy {}: {}".format(feed_url, exc))
 
     return matches
 
 
-def collect_streams_and_iframes(text: str, base_url: str) -> tuple[list[str], list[str]]:
-    normalized = normalize_escaped_text(text)
+def collect_streams_and_iframes(text, base_url):
+    # type: (str, str) -> Tuple[List[str], List[str]]
+    norm = normalize_text(text)
 
-    streams = [
-        clean_text(u)
-        for u in STREAM_URL_PATTERN.findall(normalized)
-        if not is_blocked_url(u)
-    ]
+    streams = []
+    for m in STREAM_URL_PATTERN.findall(norm):
+        u = clean_url(m)
+        if u and not is_blocked_url(u):
+            streams.append(u)
 
-    soup = BeautifulSoup(normalized, "html.parser")
+    soup = BeautifulSoup(norm, "html.parser")
     iframes = []
-
     for iframe in soup.select("iframe"):
-        src = clean_text(iframe.get("src") or iframe.get("data-src") or "")
-        if src:
-            full_src = urljoin(base_url, src)
-            if not is_blocked_url(full_src):
-                iframes.append(full_src)
+        raw_src = iframe.get("src") or iframe.get("data-src") or ""
+        u = clean_url(urljoin(base_url, raw_src))
+        if u and not is_blocked_url(u):
+            iframes.append(u)
 
-    for hinted in IFRAME_HINT_PATTERN.findall(normalized):
-        cleaned = clean_text(hinted)
-        if cleaned and not re.search(r"\.(?:flv|m3u8)(?:\?|$)", cleaned, re.I):
-            full_hint = urljoin(base_url, cleaned)
-            if not is_blocked_url(full_hint):
-                iframes.append(full_hint)
+    for m in PLAYER_IFRAME_PATTERN.findall(norm):
+        u = clean_url(urljoin(base_url, m))
+        if (
+            u
+            and not is_blocked_url(u)
+            and not re.search(r"\.(?:flv|m3u8)(?:\?|$)", u, re.I)
+        ):
+            iframes.append(u)
 
-    return list(dict.fromkeys(streams)), list(dict.fromkeys(iframes))
+    return dedup_preserve_order(streams), dedup_preserve_order(iframes)
 
 
-def extract_streams_for_match(session: requests.Session, watch_url: str) -> list[str]:
-    resp = session.get(watch_url, headers=PAGE_HEADERS, timeout=20)
+def extract_streams_for_match(session, watch_url, blocked_hosts):
+    # type: (requests.Session, str, Set[str]) -> List[str]
+    resp = session.get(watch_url, headers=PAGE_HEADERS, timeout=REQUEST_TIMEOUT)
     resp.raise_for_status()
 
     found_streams, iframes = collect_streams_and_iframes(resp.text, watch_url)
 
-    visited = set()
-    queue = list(iframes[:8])
-
-    while queue and len(visited) < 8:
-        iframe_url = queue.pop(0)
-        if iframe_url in visited:
+    for iframe_url in iframes[:MAX_IFRAMES_PER_MATCH]:
+        host = (urlparse(iframe_url).netloc or "").lower()
+        if host in blocked_hosts:
             continue
-        visited.add(iframe_url)
 
         iframe_headers = {
             "User-Agent": USER_AGENT,
             "Referer": watch_url,
-            "Origin": BASE_URL,
+            "Origin": get_origin(iframe_url),
             "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             "Accept-Language": "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+            "Sec-Fetch-Dest": "iframe",
+            "Sec-Fetch-Mode": "navigate",
+            "Sec-Fetch-Site": "cross-site",
         }
-
         try:
-            sub_resp = session.get(iframe_url, headers=iframe_headers, timeout=20)
-            if sub_resp.status_code == 403:
-                print(f"[Info] 403 Forbidden tại iframe: {iframe_url}")
-                continue
-            sub_resp.raise_for_status()
-
-            sub_streams, nested_iframes = collect_streams_and_iframes(
-                sub_resp.text, iframe_url
+            sub_resp = session.get(
+                iframe_url, headers=iframe_headers, timeout=REQUEST_TIMEOUT
             )
+            if sub_resp.status_code == 403:
+                blocked_hosts.add(host)
+                print("[Info] 403 tại {} -> tạm bỏ qua host này.".format(host))
+                continue
+            if sub_resp.status_code != 200:
+                continue
+            sub_streams, _ = collect_streams_and_iframes(sub_resp.text, iframe_url)
             found_streams.extend(sub_streams)
-
-            for nxt in nested_iframes[:3]:
-                if nxt not in visited:
-                    queue.append(nxt)
         except Exception as exc:
-            print(f"[Warn] Lỗi đọc iframe {iframe_url}: {exc}")
+            print("[Warn] Lỗi iframe {}: {}".format(iframe_url, exc))
 
-    return list(dict.fromkeys(u for u in found_streams if u))
-
-
-def is_stream_reachable(session: requests.Session, stream_url: str) -> bool:
-    if not VERIFY_STREAMS:
-        return True
-    headers = {
-        "User-Agent": USER_AGENT,
-        "Referer": DEFAULT_REFERRER,
-        "Range": "bytes=0-1024",
-    }
-    try:
-        r = session.get(stream_url, headers=headers, stream=True, timeout=10)
-        ok = r.status_code in (200, 206)
-        r.close()
-        return ok
-    except Exception:
-        return False
+    return dedup_preserve_order(found_streams)
 
 
-def format_channel_label(base_name: str, stream_url: str, index: int, total: int) -> str:
-    low = stream_url.lower()
-    if total == 1:
-        return base_name
-    if "streamhaulcdn" in low or "channel-" in low:
-        return f"{base_name} [HD {index}]"
-    return f"{base_name} [Link {index}]"
+def build_playlist(matches, session):
+    # type: (List[Dict[str, str]], requests.Session) -> Tuple[str, int]
+    lines = ["#EXTM3U", ""]
+    entry_count = 0
+    blocked_hosts = set()  # type: Set[str]
+
+    for m in matches:
+        try:
+            streams = extract_streams_for_match(
+                session, m["watch_url"], blocked_hosts
+            )
+        except Exception as exc:
+            print("[Warn] Lỗi trận '{}': {}".format(m["display_name"], exc))
+            continue
+
+        for idx, stream_url in enumerate(streams, start=1):
+            label = (
+                m["display_name"]
+                if len(streams) == 1
+                else "{} [Link {}]".format(m["display_name"], idx)
+            )
+            logo_attr = ' tvg-logo="{}"'.format(m["logo"]) if m["logo"] else ""
+            lines.append(
+                '#EXTINF:-1{} group-title="{}" , {}'.format(
+                    logo_attr, GROUP_TITLE, label
+                )
+            )
+            lines.append("#EXTVLCOPT:http-user-agent={}".format(USER_AGENT))
+            lines.append("#EXTVLCOPT:http-referrer={}".format(DEFAULT_REFERRER))
+            lines.append(stream_url)
+            lines.append("")
+            entry_count += 1
+
+    return "\n".join(lines).strip() + "\n", entry_count
+
+
+def main():
+    session = requests.Session()
+    matches = get_matches(session)
+    print("Tổng số trận ứng viên: {}".format(len(matches)))
+
+    content, entry_count = build_playlist(matches, session)
+
+    if entry_count == 0 and os.path.exists("playlist.m3u"):
+        with open("playlist.m3u", "r", encoding="utf-8") as f:
+            old_content = f.read()
+        if "#EXTINF" in old_content:
+            print("Không bóc được luồng mới; giữ nguyên playlist.m3u hiện có.")
+            return
+
+    with open("playlist.m3u", "w", encoding="utf-8") as f:
+        f.write(content)
+
+    print("Hoàn tất: đã ghi {} luồng vào playlist.m3u".format(entry_count))
+
+
+if __name__ == "__main__":
+    main()
+    _name} [Link {index}]"
 
 
 def build_playlist(matches: list[dict], session: requests.Session) -> tuple[str, int]:
