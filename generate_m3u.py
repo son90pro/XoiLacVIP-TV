@@ -3,7 +3,10 @@ from urllib.parse import urljoin
 from bs4 import BeautifulSoup
 import requests
 
-LIST_URL = "https://xoilac365g.mobi/sport/football/filter/now"
+FEED_URLS = [
+    "https://xoilac365g.mobi/sport/football/filter/hot",
+    "https://xoilac365g.mobi/sport/football/filter/now",
+]
 BASE_URL = "https://xoilac365g.mobi"
 USER_AGENT = (
     "Mozilla/5.0 (Linux; Android 13; Mobile) AppleWebKit/537.36 "
@@ -36,60 +39,65 @@ def clean_text(text: str) -> str:
 
 
 def get_matches(session: requests.Session) -> list[dict]:
-    resp = session.get(LIST_URL, headers=API_HEADERS, timeout=20)
-    print(f"[Debug] /filter/now status={resp.status_code}, len={len(resp.text)}")
-    resp.raise_for_status()
-    payload = resp.json()
-
-    html_items = payload.get("data", {}).get("htmls", [])
     matches = []
     seen_urls = set()
 
-    for raw_html in html_items:
-        soup = BeautifulSoup(raw_html, "html.parser")
-        card = soup.select_one("div.main-grid-match")
-        if not card:
+    for feed_url in FEED_URLS:
+        try:
+            resp = session.get(feed_url, headers=API_HEADERS, timeout=20)
+            print(f"[Debug] {feed_url} -> status={resp.status_code}")
+            resp.raise_for_status()
+            payload = resp.json()
+        except Exception as exc:
+            print(f"[Warn] Không gọi được {feed_url}: {exc}")
             continue
 
-        fid = clean_text(card.get("data-fid", ""))
-        league = clean_text(card.get("data-league", "")) or "Bóng đá"
+        html_items = payload.get("data", {}).get("htmls", [])
+        for raw_html in html_items:
+            soup = BeautifulSoup(raw_html, "html.parser")
+            card = soup.select_one("div.main-grid-match")
+            if not card:
+                continue
 
-        home_el = card.select_one(".gmd-home_team p")
-        away_el = card.select_one(".gmd-away_team p")
-        home = clean_text(home_el.get_text()) if home_el else "Home"
-        away = clean_text(away_el.get_text()) if away_el else "Away"
+            fid = clean_text(card.get("data-fid", ""))
+            league = clean_text(card.get("data-league", "")) or "Bóng đá"
 
-        logo_el = card.select_one(".gmd-comp_logo")
-        logo = clean_text(logo_el.get("src", "")) if logo_el else ""
+            home_el = card.select_one(".gmd-home_team p")
+            away_el = card.select_one(".gmd-away_team p")
+            home = clean_text(home_el.get_text()) if home_el else "Home"
+            away = clean_text(away_el.get_text()) if away_el else "Away"
 
-        link_el = card.select_one("a.commentator[href]") or card.select_one(
-            "a[href*='/truc-tiep/']"
-        )
-        if not link_el:
-            continue
+            logo_el = card.select_one(".gmd-comp_logo")
+            logo = clean_text(logo_el.get("src", "")) if logo_el else ""
 
-        href = clean_text(link_el.get("href", ""))
-        if not href:
-            continue
+            link_el = card.select_one("a.commentator[href]") or card.select_one(
+                "a[href*='/truc-tiep/']"
+            )
+            if not link_el:
+                continue
 
-        watch_url = urljoin(BASE_URL, href)
-        if watch_url in seen_urls:
-            continue
-        seen_urls.add(watch_url)
+            href = clean_text(link_el.get("href", ""))
+            if not href:
+                continue
 
-        blv_el = link_el.select_one("span")
-        blv = clean_text(blv_el.get_text(" ")) if blv_el else ""
-        title = f"{home} vs {away}" + (f" [{blv}]" if blv else "")
+            watch_url = urljoin(BASE_URL, href)
+            if watch_url in seen_urls:
+                continue
+            seen_urls.add(watch_url)
 
-        matches.append(
-            {
-                "fid": fid,
-                "league": league,
-                "title": title,
-                "logo": logo,
-                "watch_url": watch_url,
-            }
-        )
+            blv_el = link_el.select_one("span")
+            blv = clean_text(blv_el.get_text(" ")) if blv_el else ""
+            title = f"{home} vs {away}" + (f" [{blv}]" if blv else "")
+
+            matches.append(
+                {
+                    "fid": fid,
+                    "league": league,
+                    "title": title,
+                    "logo": logo,
+                    "watch_url": watch_url,
+                }
+            )
 
     return matches
 
@@ -105,7 +113,7 @@ def extract_m3u8_from_watch_page(session: requests.Session, watch_url: str) -> l
     candidate_iframes = []
     for iframe in soup.select("iframe"):
         src = clean_text(iframe.get("src") or iframe.get("data-src") or "")
-        if src and ("facebook.com/plugins" not in src):
+        if src and "facebook.com/plugins" not in src:
             candidate_iframes.append(urljoin(watch_url, src))
 
     for extra_url in PLAYER_URL_PATTERN.findall(html_text):
@@ -142,7 +150,6 @@ def build_playlist(matches: list[dict], session: requests.Session) -> tuple[str,
             continue
 
         if not urls:
-            print(f"[Info] Chưa tìm thấy .m3u8 cho '{m['title']}'")
             continue
 
         for idx, stream_url in enumerate(urls, start=1):
@@ -168,7 +175,7 @@ def main() -> None:
         print(f"[Error] Lỗi gọi danh sách trận: {exc}")
         raise SystemExit(1)
 
-    print(f"Tổng số trận tìm được: {len(matches)}")
+    print(f"Tổng số trận ứng viên: {len(matches)}")
     content, stream_count = build_playlist(matches, session)
 
     with open("playlist.m3u", "w", encoding="utf-8") as f:
